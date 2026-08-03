@@ -1,0 +1,145 @@
+From a89ff0be6f08efd1557afe7fa892196e296e4f30 Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:15:07 -0400
+Subject: thorip: Eden arm - concurrent binning + non-conservative LRZ combined
+
+PROBLEM
+  Patch 0104's RISK and HOW TO MEASURE both require testing concurrent binning
+  together with non-conservative LRZ, because a7xx uses two LRZ buffers (one per
+  depth direction) with an LRZ_FLIP_BUFFER event partly to support concurrent
+  binning, so the two features interact. That combination was UNEXECUTABLE:
+  every arm inserts at the same anchor in 00-turnip-defaults.conf, so any two
+  conflict textually, and scripts/build.sh refuses a second --with= up front.
+  A patch header stating a measurement step the build system rejects is a D3
+  defect (REVIEW.md R1-6). This patch makes the step executable.
+
+MECHANISM
+  One patch setting BOTH existing declared driconf keys for Eden:
+  tu_allow_concurrent_binning=true and disable_conservative_lrz=true. No new
+  code, no new option. This is the only supported way to test the combination;
+  do not attempt to stack 0104 and 0105.
+
+RISK
+  Union of arm 0104's and arm 0105's risks, and the LRZ half dominates. Upstream
+  states that not invalidating LRZ on blend-plus-depth-write draws "can lead to
+  incorrect rendering", so this arm can produce missing, punched-through or
+  stale geometry. Additionally the two features interact in a way nobody here
+  has observed, so a defect appearing only in combination is possible even if
+  0104 and 0105 are each individually clean. Unfit for any default. Measure the
+  single arms first: a combined result is uninterpretable without them.
+
+SUSTAINED-COST ANALYSIS
+  Spends what 0104 spends (GPU parallelism, GMEM/VSC residency; a740 has
+  num_vsc_pipes = 32) and saves what 0105 saves (fragments rejected early are
+  neither shaded nor blended, reducing shader cycles and colour-buffer traffic).
+  Neither half adds DRAM traffic or CPU work, so this is not in the "raise power
+  to raise FPS" class PLAN section 4 rule 3 penalises. Because the two effects
+  push GPU utilisation in opposite directions, battery and temperature must be
+  reported, not inferred from the single-arm results.
+
+  HYPOTHESIS (unmeasured)
+    Direction only: if 0104 and 0105 are each neutral-or-better and do not
+    interact badly, the combination may be better than either. Equally, LRZ
+    retained across a concurrent-binning LRZ buffer flip is exactly where a
+    correctness defect would appear. Net sign unknown, magnitude not predicted.
+
+KILL-SWITCH
+  Build-level: not in patches/series; build with
+    scripts/build.sh --with=0106
+  Runtime, per component:
+    TU_DEBUG=nocb                                  disables the CB half, wins over driconf
+    setprop debug.mesa.tu.debug nocb
+    env var       disable_conservative_lrz=false   restores conservative LRZ
+    Android prop  setprop mesa.disable.conservative.lrz false
+    TU_DEBUG=nolrz                                 global LRZ hammer
+  Note tu_allow_concurrent_binning is NOT settable as a property in any prefix
+  form: it maps to "mesa.tu.allow.concurrent.binning", 32 characters, which is
+  truncated by the char[PROP_NAME_MAX] buffer in os_get_android_option().
+  Use TU_DEBUG=nocb for that half. See docs/TUNING.md section 4.3.
+
+HOW TO MEASURE
+  Prerequisites, both mandatory: arms 0104 and 0105 must each already have a
+  recorded result, and arm 0105 must have PASSED its 8-position visual check.
+  A combined number without both single-arm baselines is uninterpretable.
+
+  MANDATORY visual check, inherited from 0105 and per PLAN section 6.5: capture
+  the fixed 8 positions - dense foliage, water surface, shrine interior with
+  heavy blending, a fire or particle effect, a menu/UI overlay, the Depths, a
+  sky/cloud view, and a scene with visible shadows - in the stock build and in
+  the --with=0106 build at identical camera positions. ANY visible difference
+  rejects this arm regardless of frametime, and a difference that appears here
+  but not in 0105 alone is an interaction defect worth reporting in its own
+  right.
+
+  Then PLAN section 6.3 A/B, minimum 10 minutes, first 3 discarded, A/B/A, on
+  the same heavy-overdraw route used for 0105. Report p99 and p99.9 frametime,
+  last-minute versus first-minute sustained comparison, frames over 25 ms,
+  battery percent consumed, start and end skin temperature, and any device-lost
+  event. Compare against the 0104-alone and 0105-alone tables, not only against
+  stock.
+HOW THE OVERRIDE ACTUALLY WORKS (corrected per REVIEW.md R1-8). The function
+  that makes an env var or Android property beat a matching driconf section is
+  parseOptConfAttr() in src/util/xmlconfig.c, NOT driParseOptionInfo().
+  driParseOptionInfo() applies os_get_option() over the BUILT-IN DEFAULT and runs
+  before any conf section is parsed, so citing it would not establish precedence
+  over the profile. parseOptConfAttr() takes an
+    else if (os_get_option(cache->info[opt].name))
+  branch that discards the conf value and logs
+    ATTENTION: option value of option %s ignored.
+  That log line is the on-device confirmation string to look for.
+
+  AN EMPTY PROPERTY VALUE IS INDISTINGUISHABLE FROM UNSET (REVIEW.md R1-1).
+  os_get_android_option() returns a value only when
+  __system_property_get() reports len > 0, so `setprop <key> ""` leaves
+  os_get_option() returning NULL and the override branch is never taken. Setting
+  a property to the empty string is therefore NEVER a valid way to ask for
+  upstream behaviour anywhere in this repo. Use a real value, or change the
+  build. The bare env-var form differs: getenv() returns a non-NULL empty
+  string, so `force_vk_devicename=` as an env var does take the branch.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes. Generated from a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 (mesa 26.2.0-rc3) via the
+  github.com/sailfishos-mirror/mesa mirror, then git format-patch, then
+  re-checked with `git apply --check` and a real `git am --3way` against a
+  pristine checkout of the same SHA. Pre-image blob of the single file this
+  patch touches, src/freedreno/vulkan/00-turnip-defaults.conf, is
+  0596f6c0e568399b0604f4dd7f5482181735f16a; verify with
+    git show 5db7111ffb9f932815baf7b299cd4db772e6d301:src/freedreno/vulkan/00-turnip-defaults.conf | git hash-object --stdin
+  This patch touches exactly that one path and no other.
+
+  NOT compile-tested: this repo has no NDK, meson or clang. The change is data
+  only and adds no C or C++.
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 0596f6c0e568399b0604f4dd7f5482181735f16a..fd2bb4d67effbe1162e89670072930e69d099702 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -117,5 +117,24 @@
+             <!-- All enemies are invisible without tu_enable_ssbo_emulation -->
+             <option name="tu_enable_ssbo_emulation" value="true" />
+         </application>
++        <!-- thorip Eden/TOTK arm: concurrent binning AND non-conservative LRZ
++             Combined arm (B6 x B7). Exists because arms 0104 and 0105 both
++             insert at this anchor and therefore cannot be stacked with two
++             build.sh with= flags; a7xx carries two LRZ buffers partly because of
++             concurrent binning, so the interaction must be measurable in one
++             build (REVIEW.md R1-6).
++             INHERITS ARM 0105's MANDATORY 8-POSITION VISUAL CHECK.
++             Opt-in A/B arm, not in patches/series. See docs/TUNING.md.
++             Both an application and an engine block are carried because it is
++             unknown which of pApplicationName / pEngineName Eden populates.
++        -->
++        <application name="thorip Eden app" application_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_allow_concurrent_binning" value="true" />
++            <option name="disable_conservative_lrz" value="true" />
++        </application>
++        <engine engine_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_allow_concurrent_binning" value="true" />
++            <option name="disable_conservative_lrz" value="true" />
++        </engine>
+     </device>
+ </driconf>

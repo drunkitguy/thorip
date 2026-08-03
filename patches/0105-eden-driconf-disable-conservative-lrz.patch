@@ -1,0 +1,140 @@
+From 1cdf784e167db561721796e4ca174ac721e367bc Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:15:06 -0400
+Subject: thorip: Eden arm - disable_conservative_lrz=true
+
+PROBLEM
+  PLAN B7 wants LRZ (early-Z rejection) retained more often on a740, and rated
+  it the highest visual-corruption risk in the backlog assuming a hand-written
+  tu_lrz.cc change. The pinned tree shows that is not required for the largest
+  case. tu_drirc_gen.py declares:
+    # Conservative LRZ (default true) invalidates LRZ on draws with
+    # blend and depth-write enabled, because this can lead to incorrect
+    # rendering.  Driconf can be used to disable conservative LRZ for
+    # games which do not have the problematic sequence of draws *and*
+    # suffer a performance loss with conservative LRZ.
+    B("disable_conservative_lrz", False, "Disable conservative LRZ", ...)
+  So upstream ships a supported per-application switch for exactly the
+  blend-plus-depth-write invalidation and documents per-game opt-out as the
+  intended use. TOTK is a heavy-overdraw open world where LRZ pays most, and
+  Eden gets no such entry.
+
+MECHANISM
+  Sets the existing declared driconf key disable_conservative_lrz to true for
+  Eden. No new code, no change to tu_lrz.cc, no device-info gating invented by
+  us. This is the upstream-sanctioned lever, which is why this arm exists
+  instead of the hand-written change PLAN B7 originally scoped.
+
+RISK
+  Highest-risk arm in the set, and it is a CORRECTNESS risk rather than a
+  performance one. Upstream's own comment states that draws with blend and
+  depth-write enabled "can lead to incorrect rendering" if LRZ is not
+  invalidated. Disabling conservative LRZ can therefore produce missing,
+  punched-through or stale geometry, scene-specific and possibly subtle.
+  Upstream's precondition is explicit: only for games that do NOT have the
+  problematic sequence of draws AND that measurably lose performance to
+  conservative LRZ. Neither half is established for TOTK. Unfit for any default
+  until both are shown.
+
+SUSTAINED-COST ANALYSIS
+  Retaining LRZ REDUCES work: fragments rejected early are neither shaded nor
+  blended, cutting shader cycles and colour-buffer traffic. That places it in
+  the bandwidth-reducing class PLAN section 4 rule 3 prefers, so if it is
+  correct on this title it should be thermally positive as well as faster. It
+  spends nothing extra: no DRAM traffic, no CPU work, no added instrumentation.
+  The cost is entirely correctness risk, not power.
+
+  HYPOTHESIS (unmeasured)
+    Direction only: on a heavy-overdraw scene, keeping LRZ live across
+    blend-plus-depth-write draws may reduce shaded fragments. Magnitude not
+    predicted. It may also be zero if TOTK rarely hits the invalidating
+    sequence, in which case the correct outcome is to drop this arm.
+
+KILL-SWITCH
+  Build-level: not in patches/series; build with
+    scripts/build.sh --with=0105
+  Runtime:
+    env var        disable_conservative_lrz=false
+    Android prop   setprop mesa.disable.conservative.lrz false
+    TU_DEBUG=nolrz is the global hammer that disables LRZ entirely. Upstream
+    caveat: nolrz still allocates the LRZ buffer, so it is a behaviour switch
+    and not a memory-footprint switch.
+  Property-name note: "disable_conservative_lrz" maps to
+  "mesa.disable.conservative.lrz" at 29 characters, which fits the 31 usable
+  characters unprefixed but NOT with the "debug." prefix (35, truncated). Use
+  the unprefixed form above.
+
+HOW TO MEASURE
+  MANDATORY visual check FIRST, per PLAN section 6.5. Capture the fixed
+  8-position screenshot set - dense foliage, water surface, shrine interior with
+  heavy blending, a fire or particle effect, a menu/UI overlay, the Depths, a
+  sky/cloud view, and a scene with visible shadows - in the stock build and in
+  the --with=0105 build at identical camera positions. ANY visible difference
+  rejects this arm regardless of frametime.
+  Only if the screenshots are identical: PLAN section 6.3 A/B on a
+  heavy-overdraw route, 10+ minutes, first 3 discarded, A/B/A. Report p99 and
+  p99.9 frametime, last-minute versus first-minute sustained comparison, frames
+  over 25 ms, battery percent, start and end temperature.
+  Both halves of upstream's precondition must be reported: no incorrect
+  rendering, AND a real loss to conservative LRZ in the stock arm.
+HOW THE OVERRIDE ACTUALLY WORKS (corrected per REVIEW.md R1-8). The function
+  that makes an env var or Android property beat a matching driconf section is
+  parseOptConfAttr() in src/util/xmlconfig.c, NOT driParseOptionInfo().
+  driParseOptionInfo() applies os_get_option() over the BUILT-IN DEFAULT and runs
+  before any conf section is parsed, so citing it would not establish precedence
+  over the profile. parseOptConfAttr() takes an
+    else if (os_get_option(cache->info[opt].name))
+  branch that discards the conf value and logs
+    ATTENTION: option value of option %s ignored.
+  That log line is the on-device confirmation string to look for.
+
+  AN EMPTY PROPERTY VALUE IS INDISTINGUISHABLE FROM UNSET (REVIEW.md R1-1).
+  os_get_android_option() returns a value only when
+  __system_property_get() reports len > 0, so `setprop <key> ""` leaves
+  os_get_option() returning NULL and the override branch is never taken. Setting
+  a property to the empty string is therefore NEVER a valid way to ask for
+  upstream behaviour anywhere in this repo. Use a real value, or change the
+  build. The bare env-var form differs: getenv() returns a non-NULL empty
+  string, so `force_vk_devicename=` as an env var does take the branch.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes. Generated from a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 (mesa 26.2.0-rc3) via the
+  github.com/sailfishos-mirror/mesa mirror, then git format-patch, then
+  re-checked with `git apply --check` and a real `git am --3way` against a
+  pristine checkout of the same SHA. Pre-image blob of the single file this
+  patch touches, src/freedreno/vulkan/00-turnip-defaults.conf, is
+  0596f6c0e568399b0604f4dd7f5482181735f16a; verify with
+    git show 5db7111ffb9f932815baf7b299cd4db772e6d301:src/freedreno/vulkan/00-turnip-defaults.conf | git hash-object --stdin
+  This patch touches exactly that one path and no other.
+
+  NOT compile-tested: this repo has no NDK, meson or clang. The change is data
+  only and adds no C or C++.
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 0596f6c0e568399b0604f4dd7f5482181735f16a..dc3d0113aebe01689316efd3f1744e899b80bfb2 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -117,5 +117,19 @@
+             <!-- All enemies are invisible without tu_enable_ssbo_emulation -->
+             <option name="tu_enable_ssbo_emulation" value="true" />
+         </application>
++        <!-- thorip Eden/TOTK arm: keep LRZ across blend+depth-write draws (B7) - VISUAL RISK
++             Opt-in A/B arm, not in patches/series. See docs/TUNING.md.
++             Match keys are UNVERIFIED for Eden; run the 0101 probe first.
++             Both an application and an engine block are carried because it is
++             unknown which of pApplicationName / pEngineName Eden populates. They
++             set the same option to the same value, so a double match re-sets the
++             option to the value it already had and is harmless.
++        -->
++        <application name="thorip Eden app" application_name_match="[Ee]den|[Yy]uzu">
++            <option name="disable_conservative_lrz" value="true" />
++        </application>
++        <engine engine_name_match="[Ee]den|[Yy]uzu">
++            <option name="disable_conservative_lrz" value="true" />
++        </engine>
+     </device>
+ </driconf>

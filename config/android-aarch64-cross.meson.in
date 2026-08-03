@@ -1,0 +1,52 @@
+# thorip meson cross file TEMPLATE for arm64-v8a / Android.
+#
+# scripts/build.sh substitutes the at-sign-delimited tokens below and writes the
+# result to $THORIP_WORK/android-aarch64-cross.meson. Do not edit the generated
+# copy; edit this template. tests/test_pins.py asserts that build.sh substitutes
+# every token that appears here, so adding one without wiring it up fails tests.
+#
+# Tokens:
+#   @NDK_BIN@       absolute path to
+#                   $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+#   @CLANG_TRIPLE@  e.g. aarch64-linux-android33   (from config/BASELINE.env)
+#   @SDK_VERSION@   e.g. 33                        (from config/BASELINE.env)
+
+[binaries]
+ar           = '@NDK_BIN@/llvm-ar'
+# Invoke clang directly with an explicit --target rather than the per-API-level
+# wrapper script (aarch64-linux-android33-clang). The wrappers are an NDK
+# convenience that has been de-emphasised in newer NDKs, and nobody on this
+# project has downloaded r29 to confirm they still ship (REVIEW.md R1-15).
+# clang plus --target is the wrapper-independent form and behaves identically.
+# Meson passes the whole list as the compiler command, so --target applies to
+# both compiling and linking.
+c            = ['@NDK_BIN@/clang', '--target=@CLANG_TRIPLE@']
+cpp          = ['@NDK_BIN@/clang++', '--target=@CLANG_TRIPLE@']
+c_ld         = 'lld'
+cpp_ld       = 'lld'
+strip        = '@NDK_BIN@/llvm-strip'
+ranlib       = '@NDK_BIN@/llvm-ranlib'
+# pkg-config must NOT resolve host (x86_64 Debian) libraries for an aarch64
+# Android target. /dev/null makes every dependency lookup fail closed, which is
+# what we want: this build has no external deps beyond the NDK sysroot.
+pkg-config   = ['/usr/bin/env', 'PKG_CONFIG_LIBDIR=/dev/null', 'pkg-config']
+llvm-config  = ['/usr/bin/false']
+
+[built-in options]
+# -fno-exceptions / -fno-unwind-tables / -fno-asynchronous-unwind-tables and
+# -static-libstdc++ follow the shape used by working public Turnip builders
+# (whitebelyash/AdrenoToolsDrivers turnip_builder.sh). -static-libstdc++ matters
+# because the .so is dlopen()ed by AdrenoTools into an app process that does not
+# ship a matching libc++_shared.so.
+c_args       = ['-O2', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
+cpp_args     = ['-O2', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
+cpp_link_args = ['-static-libstdc++']
+
+[host_machine]
+system       = 'android'
+cpu_family   = 'aarch64'
+cpu          = 'armv8'
+endian       = 'little'
+
+[properties]
+needs_exe_wrapper = true

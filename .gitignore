@@ -1,0 +1,25 @@
+# Upstream Mesa checkout — cloned by scripts/build.sh at the pinned SHA, never committed.
+/mesa/
+/mesa-*/
+
+# Build scratch and artifacts. scripts/build.sh defaults these OUTSIDE the repo
+# (PROJECT_BRIEF section 7); these entries exist only so an explicit
+# THORIP_OUT pointing back inside the tree cannot be committed by accident.
+/out/
+/.work/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+
+# Zero-byte debris created by a broken tool hook shelling through cmd.exe:
+# '>' and ')' in tool text became redirections, producing 0-byte files named
+# after whatever followed. Cause was external to this repo (see docs/REVIEW.md).
+# NOT ignored on purpose — the root-cleanliness test in tests/run_tests.py must
+# keep failing on them so the cause gets fixed rather than hidden. Listed here
+# as documentation only.

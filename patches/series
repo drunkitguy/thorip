@@ -1,0 +1,30 @@
+# thorip — patches applied by DEFAULT, in this order, with `git am --3way`.
+#
+# THIS LIST IS INTENTIONALLY EMPTY.
+#
+# That is a deliberate engineering position, not an oversight:
+#
+#   * STATUS W6 makes it BLOCKING for any patch to default its new behaviour to
+#     "on" before a single hardware A/B exists.
+#   * Zero measurements exist. Nobody on this project has an AYN Thor Pro
+#     (PROJECT_BRIEF §4), so no arm has earned default-on status.
+#   * Every patch in this fork is a pure driconf data change, so there is no
+#     such thing as "applied but switched off at runtime by default" — applying
+#     it IS switching it on.
+#
+# Therefore the default thorip build is byte-for-byte upstream behaviour, and
+# every candidate change ships as an opt-in arm in patches/series.arms, built
+# with `scripts/build.sh --with=NNNN`. This is exactly the paired-build A/B
+# mechanism PLAN §6.4(c) specifies as the fallback that works for users without
+# root, which on Android is most users.
+#
+# Consequences to be aware of:
+#   * `scripts/build.sh` and `scripts/build.sh --baseline` currently produce
+#     identical output. build.sh still distinguishes them: --baseline additionally
+#     asserts that no patch was applied, and labels the output out/baseline/.
+#   * The first arm to survive the PLAN §6 protocol on real hardware, reported by
+#     a real device owner, gets promoted into this file — and not before.
+#
+# Format when this file becomes non-empty: one patch filename per line, applied
+# top to bottom. Comments start with '#'. Files must exist in patches/ and must
+# not end in .PROPOSED. tests/test_patches.py enforces all of that.

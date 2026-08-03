@@ -1,0 +1,147 @@
+From 18936fbcc546d1755d23477438bfbd90bd595efe Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:15:06 -0400
+Subject: thorip: Eden arm - tu_allow_concurrent_binning=true
+
+PROBLEM
+  PLAN B6 asks whether concurrent binning should be enabled on a740. The pinned
+  tree answers half the question: tu_drirc_gen.py declares
+    B("tu_allow_concurrent_binning", False,
+      "Allow concurrent binning on A7XX+, the CB is disabled by default because
+       it regresses performance on desktop games", ...)
+  so on a7xx concurrent binning is available but OFF by default, and upstream's
+  stated reason is desktop games - not Android, not a Switch emulator, not a740
+  specifically. Eden/TOTK is exactly the workload class that default was not
+  chosen for. Whether CB helps here is unmeasured.
+
+  This also corrects a PLAN B6 assumption: no code change is needed to test
+  this, and it is not only a TU_DEBUG flag but a first-class driconf key.
+
+MECHANISM
+  Sets the existing declared driconf key tu_allow_concurrent_binning to true for
+  Eden. No new code. Note the TU_DEBUG interaction in
+  tu_device.cc:tu_init_dri_options(), which runs AFTER driconf parsing:
+    if (TU_DEBUG(NO_CONCURRENT_BINNING))    allow_concurrent_binning = false;
+    if (TU_DEBUG(FORCE_CONCURRENT_BINNING)) allow_concurrent_binning = true;
+  so TU_DEBUG=nocb always wins over this patch, which is what makes the runtime
+  kill-switch below reliable.
+
+RISK
+  Low correctness risk: both states are supported upstream paths on a7xx and the
+  flag exists to switch between them. There is a known interaction with LRZ,
+  since a7xx carries two LRZ buffers (one per depth direction) and flips between
+  them with an LRZ_FLIP_BUFFER event, so this should be A/B'd alongside the LRZ
+  arm and not only in isolation - see HOW TO MEASURE for how, which is now an
+  executable procedure. a740 reports has_lrz_feedback = True and
+  has_lrz_dir_tracking = True via a7xx_base
+  (src/freedreno/common/freedreno_devices.py:807-808), so the bidirectional-LRZ
+  machinery this interacts with is present on this part.
+
+SUSTAINED-COST ANALYSIS
+  Concurrent binning overlaps the binning pass with rendering, spending GPU
+  parallelism and some GMEM/VSC residency (a740: num_vsc_pipes = 32) in exchange
+  for reduced serialisation. It does not add DRAM traffic and does not add CPU
+  work, so it is not in the "raise power to raise FPS" class PLAN section 4
+  rule 3 penalises. It could still raise instantaneous GPU utilisation and
+  therefore power, which is why the measurement below requires battery and
+  temperature rather than frametime alone.
+
+  HYPOTHESIS (unmeasured)
+    Direction only: upstream reports CB regresses desktop games, so the
+    direction on Eden could equally be a regression. Included because upstream's
+    justification does not cover this workload, not because a win is expected.
+    Magnitude not predicted.
+
+KILL-SWITCH
+  Build-level: not in patches/series; build with
+    scripts/build.sh --with=0104
+  Runtime, most reliable first:
+    TU_DEBUG=nocb                 applied after driconf, always wins
+    Android prop  setprop debug.mesa.tu.debug nocb
+    env var       tu_allow_concurrent_binning=false
+  WARNING, verified: "tu_allow_concurrent_binning" maps to
+  "mesa.tu.allow.concurrent.binning", 32 characters, which does NOT fit the
+  char[PROP_NAME_MAX] buffer in os_get_android_option() (bionic PROP_NAME_MAX is
+  32, leaving 31 usable plus NUL). It is silently truncated and the lookup fails
+  in EVERY prefix form. Use TU_DEBUG=nocb, whose mapped name is short, or the
+  plain environment variable. See docs/TUNING.md section 4.3.
+
+HOW TO MEASURE
+  PLAN section 6 A/B, minimum 10 minute runs, first 3 minutes discarded,
+  A then B then A again. Three arms:
+    A  stock build                (CB off, upstream default)
+    B  --with=0104                (CB on)
+    C  --with=0104 + TU_DEBUG=nocb   control that must reproduce A
+  Report p99 and p99.9 frametime, last-minute versus first-minute sustained
+  comparison, frames over 25 ms, battery percent consumed, start and end skin
+  temperature, and any device-lost event.
+
+  For the LRZ interaction, build the dedicated combined arm:
+    scripts/build.sh --with=0106
+  which sets tu_allow_concurrent_binning=true AND disable_conservative_lrz=true
+  in one patch. Do NOT attempt `--with=0104 --with=0105`: every arm inserts at
+  the same anchor in 00-turnip-defaults.conf, so any two conflict textually and
+  build.sh refuses a second --with= up front. Patch 0106 exists precisely
+  because this measurement step was previously unexecutable (REVIEW.md R1-6).
+  Arm 0106 inherits arm 0105's mandatory 8-position visual check.
+HOW THE OVERRIDE ACTUALLY WORKS (corrected per REVIEW.md R1-8). The function
+  that makes an env var or Android property beat a matching driconf section is
+  parseOptConfAttr() in src/util/xmlconfig.c, NOT driParseOptionInfo().
+  driParseOptionInfo() applies os_get_option() over the BUILT-IN DEFAULT and runs
+  before any conf section is parsed, so citing it would not establish precedence
+  over the profile. parseOptConfAttr() takes an
+    else if (os_get_option(cache->info[opt].name))
+  branch that discards the conf value and logs
+    ATTENTION: option value of option %s ignored.
+  That log line is the on-device confirmation string to look for.
+
+  AN EMPTY PROPERTY VALUE IS INDISTINGUISHABLE FROM UNSET (REVIEW.md R1-1).
+  os_get_android_option() returns a value only when
+  __system_property_get() reports len > 0, so `setprop <key> ""` leaves
+  os_get_option() returning NULL and the override branch is never taken. Setting
+  a property to the empty string is therefore NEVER a valid way to ask for
+  upstream behaviour anywhere in this repo. Use a real value, or change the
+  build. The bare env-var form differs: getenv() returns a non-NULL empty
+  string, so `force_vk_devicename=` as an env var does take the branch.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes. Generated from a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 (mesa 26.2.0-rc3) via the
+  github.com/sailfishos-mirror/mesa mirror, then git format-patch, then
+  re-checked with `git apply --check` and a real `git am --3way` against a
+  pristine checkout of the same SHA. Pre-image blob of the single file this
+  patch touches, src/freedreno/vulkan/00-turnip-defaults.conf, is
+  0596f6c0e568399b0604f4dd7f5482181735f16a; verify with
+    git show 5db7111ffb9f932815baf7b299cd4db772e6d301:src/freedreno/vulkan/00-turnip-defaults.conf | git hash-object --stdin
+  This patch touches exactly that one path and no other.
+
+  NOT compile-tested: this repo has no NDK, meson or clang. The change is data
+  only and adds no C or C++.
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 0596f6c0e568399b0604f4dd7f5482181735f16a..0e736bf3eeee5174694c4d2a0fab555282eb262e 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -117,5 +117,19 @@
+             <!-- All enemies are invisible without tu_enable_ssbo_emulation -->
+             <option name="tu_enable_ssbo_emulation" value="true" />
+         </application>
++        <!-- thorip Eden/TOTK arm: enable concurrent binning on a7xx (B6)
++             Opt-in A/B arm, not in patches/series. See docs/TUNING.md.
++             Match keys are UNVERIFIED for Eden; run the 0101 probe first.
++             Both an application and an engine block are carried because it is
++             unknown which of pApplicationName / pEngineName Eden populates. They
++             set the same option to the same value, so a double match re-sets the
++             option to the value it already had and is harmless.
++        -->
++        <application name="thorip Eden app" application_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_allow_concurrent_binning" value="true" />
++        </application>
++        <engine engine_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_allow_concurrent_binning" value="true" />
++        </engine>
+     </device>
+ </driconf>

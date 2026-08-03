@@ -1,0 +1,26 @@
+# Line endings are load-bearing in this repository.
+#
+# Patches are applied with `git am --3way` against a pinned upstream tree, and
+# scripts/regen-*.sh assert byte-identical output by sha256. On Windows, git's
+# default autocrlf would rewrite LF to CRLF on checkout, which changes those
+# bytes: patches stop applying, the generator determinism check fails, and the
+# blob assertions in scripts/build.sh reject files that are actually correct.
+#
+# Normalise everything to LF, and treat the byte-exact artifacts as binary so
+# git never touches them at all.
+
+* text=auto eol=lf
+
+# Byte-exact: never munged in either direction. Patch bodies embed upstream
+# Mesa merge request !39751 verbatim and are content-hash pinned.
+*.patch     -text
+*.msg       -text
+
+# Shell scripts break outright with CRLF (`\r` becomes part of the shebang and
+# of every argument), so they are LF even on a Windows checkout.
+*.sh        text eol=lf
+Dockerfile  text eol=lf
+
+# PowerShell is the one Windows-native entry point; CRLF is conventional there
+# and harmless, since nothing hashes it.
+*.ps1       text eol=crlf

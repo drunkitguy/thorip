@@ -1,0 +1,197 @@
+From 21bbdfaa0ad6680ee4acb7071a9ccf256a496ec8 Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:15:08 -0400
+Subject: thorip: second-stage probe for executable= driconf matching
+
+PROBLEM
+  Arm 0101 probes applicationName and engineName. If it reports CONTROL-only -
+  driconf works, but none of our regexes matched Eden's strings - then the whole
+  B1 profile is inert and the remaining candidate is executable= matching on the
+  process name, whose value (the package id) is the one thing knowable without
+  guessing. That key was previously excluded from the repo on an inference
+  labelled VERIFIED (REVIEW.md R1-3), and then probed inside 0101, which coupled
+  a fault risk to the zero-risk CONTROL result (REVIEW.md R2-28). This arm
+  isolates it.
+
+MECHANISM
+  Three sections setting the declared option force_vk_devicename:
+    1 CONTROL, application_name_match=".*"   - so a null result stays interpretable
+    1 executable_regexp="[Ee]den"            - matches a process name containing eden
+    1 executable="dev.eden.eden_emulator"    - exact match on the package id
+  Ordered so the executable probes override the CONTROL when they hit. The arm
+  needs its own CONTROL: without it, "name unchanged" would again conflate
+  "driconf inert" with "executable did not match".
+
+  Changes NO rendering behaviour. Changes one reported string.
+
+RISK
+  The one arm in this repo with a crash-on-launch path, and it is the reason this
+  is not part of 0101. execName is not NULL-normalised (xmlconfig.c:1356 versus
+  :1352/:1354), util_get_process_name() can return NULL, and parseAppAttr() calls
+  strcmp() at :773 and regexec() at :779 on it unguarded. Likelihood low
+  (bionic sets __progname from argv[0] unconditionally; strdup-under-OOM is the
+  residual path), consequence contained (Eden fails to initialise Vulkan,
+  recoverable by selecting another driver), and the failure is itself the
+  answer. Also carries 0101's blast radius: the CONTROL matches every app.
+
+SUSTAINED-COST ANALYSIS
+  Spends nothing: no bandwidth, no CPU work at draw or renderpass granularity,
+  no GMEM residency change, no instrumentation. Three matches once at instance
+  creation. There is no performance dimension to this arm at all, and no
+  performance data from it is admissible.
+
+KILL-SWITCH
+  Build-level, and build-level only, exactly as for 0101: install a build that
+  does not contain 0107. It is in patches/series.arms and never in
+  patches/series. If the build will not start at all, the kill-switch is
+  selecting a different driver in Eden, which is always available because
+  AdrenoTools drivers are per-app and unprivileged.
+  The property path can only substitute a different marker string, not restore
+  the real name.
+HOW THE OVERRIDE ACTUALLY WORKS (per REVIEW.md R1-8). The function that makes
+  an env var or Android property beat a matching driconf section is
+  parseOptConfAttr() in src/util/xmlconfig.c, NOT driParseOptionInfo().
+  driParseOptionInfo() applies os_get_option() over the BUILT-IN DEFAULT and runs
+  before any conf section is parsed, so citing it would not establish precedence
+  over the profile. parseOptConfAttr() takes an
+    else if (os_get_option(cache->info[opt].name))
+  branch that discards the conf value and logs
+    ATTENTION: option value of option %s ignored.
+  That log line is the on-device confirmation string to look for.
+
+  AN EMPTY PROPERTY VALUE IS INDISTINGUISHABLE FROM UNSET (REVIEW.md R1-1).
+  os_get_android_option() returns a value only when __system_property_get()
+  reports len > 0, so `setprop <key> ""` leaves os_get_option() returning NULL and
+  the override branch is never taken. Setting a property to the empty string is
+  therefore NEVER a valid way to ask for upstream behaviour anywhere in this repo.
+  Use a real value, or change the build. The bare env-var form differs: getenv()
+  returns a non-NULL empty string, so `force_vk_devicename=` as an env var does
+  take the branch.
+
+HOW TO MEASURE
+  No timing, no frametime log, no admissible performance data. Prerequisite: run
+  arm 0101 FIRST and only proceed if it reported thorip-probe-CONTROL-only.
+
+  Procedure: install the --with=0107 build, open Eden's graphics/driver
+  information, read the reported GPU name, and record which of these you see:
+    thorip-probe-EXECEXACT   executable= matched the package id exactly. Best
+                             outcome: rewrite the arms to use executable= and
+                             stop guessing at VkApplicationInfo strings.
+    thorip-probe-EXECREGEX   executable_regexp= matched. Executable matching
+                             works; read the real process name and pin it.
+    thorip-probe-EXEC-CONTROL  driconf works, executable matching did not match.
+                             All three key families are exhausted; B1 collapses
+                             to the property path in docs/TUNING.md section 4.3.
+    name unchanged           static driconf is not applying at all, which
+                             contradicts 0101 and means something changed between
+                             the two builds. Re-run 0101.
+    Eden fails to start      execName was NULL. That IS the result; report it.
+  Then REMOVE this build.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes. Generated by editing a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 obtained from the
+  github.com/sailfishos-mirror/mesa mirror, then git format-patch, then
+  re-checked with `git apply --check` and a real `git am --3way` against a
+  pristine checkout of the same SHA. Pre-image blob of the single file this patch
+  touches, src/freedreno/vulkan/00-turnip-defaults.conf, is
+  0596f6c0e568399b0604f4dd7f5482181735f16a; verify with
+    git show 5db7111ffb9f932815baf7b299cd4db772e6d301:src/freedreno/vulkan/00-turnip-defaults.conf | git hash-object --stdin
+  This patch touches exactly that one path and no other.
+  force_vk_devicename is declared in VALID_COMMON_VK_OPTIONS in tu_drirc_gen.py.
+  executable and executable_regexp are declared in driconf.dtd's ATTLIST for
+  <application> and are read by driconf_static.py, so the static Android path
+  supports them.
+
+  NOT compile-tested: this repo has no NDK, meson or clang. The change is data
+  only and adds no C.
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 76 ++++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 0596f6c0e568399b0604f4dd7f5482181735f16a..23cc0b3166d6951129a78b8d61253d250679cac7 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -117,5 +117,81 @@
+             <!-- All enemies are invisible without tu_enable_ssbo_emulation -->
+             <option name="tu_enable_ssbo_emulation" value="true" />
+         </application>
++        <!-- ============ thorip: executable= match-key PROBE (0107) ============
++             SECOND-STAGE DIAGNOSTIC. Run this ONLY if arm 0101 reported
++             thorip-probe-CONTROL-only, i.e. driconf works but none of the
++             application/engine name regexes matched Eden's strings. In every
++             other outcome this arm answers a question you no longer have, and
++             it carries a fault risk 0101 does not, so there is no reason to run
++             it (REVIEW.md R2-28).
++
++             ###############################################################
++             #  NEVER SHIP. NO FRAMETIME LOG FROM THIS BUILD IS ADMISSIBLE. #
++             #  Same two reasons as 0101: the CONTROL below matches every    #
++             #  application, and Eden may key workarounds on the GPU name.   #
++             ###############################################################
++
++             WHY THIS ARM EXISTS AT ALL. An earlier version of this repo
++             asserted, under a heading reading VERIFIED, that executable= cannot
++             match under Turnip on Android. Half of that was verified and half
++             was inference. driConfigFileParseParams has no execname member, but
++             driParseConfigFiles() sets execName independently:
++                 if (!execname) execname = os_get_option("MESA_DRICONF_EXECUTABLE_OVERRIDE");
++                 if (!execname) execname = util_get_process_name();
++                 ...
++                 userData.execName = execname;
++             and on Android util_get_process_name() reaches getprogname() via the
++             DETECT_OS_ANDROID arm of u_process.c. Whether bionic's getprogname()
++             yields the package name in a zygote-forked app is UNVERIFIED in
++             either direction, and Android's Process.setArgV0() exists precisely
++             to rename app processes. The package name is the one candidate whose
++             value is knowable without guessing, so it is worth one build to
++             settle it.
++
++             THE HAZARD, which is why this is a separate arm. Unlike
++             applicationName and engineName, execName is NOT normalised:
++             xmlconfig.c:1356 assigns it with no ?: fallback, in contrast to
++             :1352 and :1354. util_get_process_name() can return NULL, since
++             __getProgramName() on the Android arm returns strdup(getprogname())
++             and returns NULL if getprogname() does. parseAppAttr() then calls
++             strcmp(exec, data->execName) at :773 and
++             regexec(&re, data->execName, ...) at :779 with NO NULL check. So a
++             conf containing either attribute can fault at instance creation.
++             Upstream's own 00-turnip-defaults.conf uses NEITHER attribute
++             anywhere, so there is no precedent establishing this path safe, in
++             contrast to application_name_match.
++
++             Likelihood is low - bionic initialises __progname from argv[0]
++             unconditionally, leaving strdup-under-OOM as the only remaining NULL
++             path - but it is not zero, and the consequence of coupling it to the
++             CONTROL would have been losing the CONTROL result to a crash.
++
++             A CRASH ON LAUNCH IS ITSELF THE RESULT. If Eden fails to initialise
++             Vulkan with this build, that is not a thorip bug report: it proves
++             execName was NULL on this device, which answers the question and
++             means executable= must never be used in a measurement arm. Record it
++             as the outcome. Mitigation if you want to probe anyway: set
++                 setprop mesa.driconf.executable.override thorip-probe
++             which guarantees execName is non-NULL, then re-run - though note that
++             then tests whether executable matching works given a known execName,
++             not what the real execName is.
++
++             A third upstream key, blake3 (parseAppAttr:767), is deliberately not
++             probed: it hashes util_get_process_exec_path(), i.e. /proc/self/exe,
++             which for every zygote-forked Android app is the same app_process
++             binary. It cannot distinguish Eden from any other app and is useless
++             here. Noted so nobody investigates it later.
++
++             Decision table: docs/TUNING.md section 4.2
++        -->
++        <application name="thorip exec probe CONTROL matches everything" application_name_match=".*">
++            <option name="force_vk_devicename" value="thorip-probe-EXEC-CONTROL" />
++        </application>
++        <application name="thorip probe exec regexp" executable_regexp="[Ee]den">
++            <option name="force_vk_devicename" value="thorip-probe-EXECREGEX" />
++        </application>
++        <application name="thorip probe exec exact" executable="dev.eden.eden_emulator">
++            <option name="force_vk_devicename" value="thorip-probe-EXECEXACT" />
++        </application>
+     </device>
+ </driconf>

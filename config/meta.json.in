@@ -1,0 +1,11 @@
+{
+  "schemaVersion": @SCHEMA_VERSION@,
+  "name": "@NAME@",
+  "description": "@DESCRIPTION@",
+  "author": "@AUTHOR@",
+  "packageVersion": "@PACKAGE_VERSION@",
+  "vendor": "@VENDOR@",
+  "driverVersion": "@DRIVER_VERSION@",
+  "minApi": @MIN_API@,
+  "libraryName": "@LIBRARY_NAME@"
+}

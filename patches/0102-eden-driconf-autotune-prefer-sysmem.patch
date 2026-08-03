@@ -1,0 +1,127 @@
+From 3df7372aa9095fabfebf60ef4b7d691292c6c813 Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:15:05 -0400
+Subject: thorip: Eden arm - tu_autotune_algorithm=prefer_sysmem
+
+PROBLEM
+  Turnip's default autotune algorithm is `bandwidth`, which estimates per-pixel
+  bandwidth per renderpass and applies a fixed handicap to GMEM. It is not tuned
+  for a740 (num_ccu = 6, tile_align_w = 96, tile_align_h = 32, tile_max_w = 2016,
+  tile_max_h = 2032, num_vsc_pipes = 32, all from the a740 add_gpus() block at
+  src/freedreno/common/freedreno_devices.py:1097 in the pinned tree) nor for a
+  Switch emulator's mix of very many small renderpasses and a few large ones.
+  Upstream already concedes whole classes of application want a different
+  answer: 00-turnip-defaults.conf hardcodes prefer_sysmem for DXVK and vkd3d.
+  Whether Eden/TOTK on a740 wants the same is UNKNOWN and unmeasured.
+
+MECHANISM
+  Sets the existing declared driconf key tu_autotune_algorithm to prefer_sysmem
+  for Eden. No new code, no new option, no algorithm change: the same one-line
+  data lever upstream uses for DXVK. Removes the per-renderpass GMEM/sysmem
+  decision and always renders to system memory.
+
+RISK
+  No correctness risk: GMEM and sysmem are both conformant paths the autotuner
+  already switches between at runtime. The real risk is a performance and power
+  REGRESSION, which is the specific regression PROJECT_BRIEF section 1 and PLAN
+  section 4 warn about.
+
+SUSTAINED-COST ANALYSIS
+  This arm SPENDS MEMORY BANDWIDTH. Sysmem rendering streams colour and depth to
+  LPDDR5X instead of resolving from on-chip GMEM, raising DRAM traffic and
+  therefore SoC power on a 6000 mAh handheld. Per PLAN section 4 rule 3 it must
+  clear a higher bar than a bandwidth-reducing change: acceptable only if
+  SUSTAINED frametime improves and battery drain does not worsen. A first-minute
+  win with a last-minute loss is a rejection. This arm is expected to be the
+  losing arm on thermals and exists so the sweep is complete and honest.
+
+  HYPOTHESIS (unmeasured)
+    Direction only, magnitude deliberately not predicted: removing
+    per-renderpass autotune profiling and tile load/store for small renderpasses
+    may reduce CPU-side and tile-setup overhead while raising DRAM traffic. The
+    net direction on sustained frametime is genuinely unknown and could be
+    either sign. Measurement: the three-arm sweep below.
+
+KILL-SWITCH
+  Build-level: not in patches/series; build with
+    scripts/build.sh --with=0102
+  Runtime, without rebuilding:
+    env var        tu_autotune_algorithm=bandwidth
+    Android prop   setprop mesa.tu.autotune.algorithm bandwidth
+  Property-name note: os_get_android_option() prepends "mesa." when the name
+  does not already start with "MESA_", maps '_' to '.', lowercases, and tries
+  the prefixes "debug.", "vendor." and "" into a char[PROP_NAME_MAX] buffer
+  (bionic PROP_NAME_MAX is 32, so 31 usable characters plus NUL).
+  "tu_autotune_algorithm" becomes "mesa.tu.autotune.algorithm" at 26
+  characters, which fits unprefixed; the "debug." form would be 32 and is
+  truncated by strlcat, so the unprefixed property is the one to use.
+
+HOW TO MEASURE
+  PLAN section 6.3 three-arm sweep, minimum 10 minutes per run, first 3 minutes
+  discarded: arm A = stock (bandwidth), arm B = --with=0102 (prefer_sysmem),
+  arm C = --with=0103 (prefer_gmem), then arm A again to detect drift. Report per
+  arm: p99 and p99.9 frametime, mean frametime over the LAST minute compared
+  against the FIRST minute after warm-up, count of frames over 25 ms, battery
+  percent consumed, start and end skin temperature. Average FPS alone is not an
+  acceptable report.
+HOW THE OVERRIDE ACTUALLY WORKS (corrected per REVIEW.md R1-8). The function
+  that makes an env var or Android property beat a matching driconf section is
+  parseOptConfAttr() in src/util/xmlconfig.c, NOT driParseOptionInfo().
+  driParseOptionInfo() applies os_get_option() over the BUILT-IN DEFAULT and runs
+  before any conf section is parsed, so citing it would not establish precedence
+  over the profile. parseOptConfAttr() takes an
+    else if (os_get_option(cache->info[opt].name))
+  branch that discards the conf value and logs
+    ATTENTION: option value of option %s ignored.
+  That log line is the on-device confirmation string to look for.
+
+  AN EMPTY PROPERTY VALUE IS INDISTINGUISHABLE FROM UNSET (REVIEW.md R1-1).
+  os_get_android_option() returns a value only when
+  __system_property_get() reports len > 0, so `setprop <key> ""` leaves
+  os_get_option() returning NULL and the override branch is never taken. Setting
+  a property to the empty string is therefore NEVER a valid way to ask for
+  upstream behaviour anywhere in this repo. Use a real value, or change the
+  build. The bare env-var form differs: getenv() returns a non-NULL empty
+  string, so `force_vk_devicename=` as an env var does take the branch.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes. Generated from a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 (mesa 26.2.0-rc3) via the
+  github.com/sailfishos-mirror/mesa mirror, then git format-patch, then
+  re-checked with `git apply --check` and a real `git am --3way` against a
+  pristine checkout of the same SHA. Pre-image blob of the single file this
+  patch touches, src/freedreno/vulkan/00-turnip-defaults.conf, is
+  0596f6c0e568399b0604f4dd7f5482181735f16a; verify with
+    git show 5db7111ffb9f932815baf7b299cd4db772e6d301:src/freedreno/vulkan/00-turnip-defaults.conf | git hash-object --stdin
+  This patch touches exactly that one path and no other.
+
+  NOT compile-tested: this repo has no NDK, meson or clang. The change is data
+  only and adds no C or C++.
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 0596f6c0e568399b0604f4dd7f5482181735f16a..bcc4aa787e48ecb6f73d35bfdf73dbd4a382cd1a 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -117,5 +117,19 @@
+             <!-- All enemies are invisible without tu_enable_ssbo_emulation -->
+             <option name="tu_enable_ssbo_emulation" value="true" />
+         </application>
++        <!-- thorip Eden/TOTK arm: force sysmem rendering (B3 sweep arm B)
++             Opt-in A/B arm, not in patches/series. See docs/TUNING.md.
++             Match keys are UNVERIFIED for Eden; run the 0101 probe first.
++             Both an application and an engine block are carried because it is
++             unknown which of pApplicationName / pEngineName Eden populates. They
++             set the same option to the same value, so a double match re-sets the
++             option to the value it already had and is harmless.
++        -->
++        <application name="thorip Eden app" application_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++        </application>
++        <engine engine_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++        </engine>
+     </device>
+ </driconf>

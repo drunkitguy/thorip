@@ -1,0 +1,103 @@
+# thorip — OPT-IN A/B arms. Never applied unless explicitly requested with
+#   scripts/build.sh --with=NNNN
+# or built in isolation with
+#   scripts/build.sh --only=NNNN
+#
+# Format:  <group> <patch-filename>
+#
+# <group> is EXPERIMENT METADATA, not the exclusion boundary. It records which
+# arms are competing answers to the same question, so that "autotune" tells you
+# 0102 and 0103 are alternatives rather than additions.
+#
+# THE EXCLUSION RULE IS STRICTER THAN THE GROUPING: at most ONE arm per build,
+# full stop, regardless of group. Every arm inserts at the same anchor in
+# src/freedreno/vulkan/00-turnip-defaults.conf (immediately before the closing
+# </device>), so ANY two of them conflict textually even when they are
+# semantically independent and sit in different groups.
+#
+# This was MEASURED, not assumed: all 20 ordered pairs of the five arms were
+# applied back to back against a pristine checkout of the pinned SHA, and every
+# pair failed on the second patch. scripts/build.sh therefore refuses a second
+# --with= up front, before the toolchain checks, rather than letting `git am`
+# fail confusingly halfway through. tests/test_series.py asserts that refusal.
+#
+# To compare two arms, build two packages and A/B them (PLAN section 6.4c).
+# To test a genuine COMBINATION of two settings, write one new patch that sets
+# both options; do not try to stack two arms.
+#
+# Verified at pin 5db7111ffb9f932815baf7b299cd4db772e6d301: every arm below was
+# generated from a real checkout of that SHA and re-tested afterwards with
+# `git apply --check` and a real `git am --3way` against a pristine checkout.
+# Both succeeded for all five. The resulting XML was re-parsed and every option
+# name was checked against the declarations in tu_drirc_gen.py, so none of them
+# will trip drirc_gen.drirc_validate() at build time.
+#
+# All five are DATA-ONLY changes to one XML file. None of them adds, removes or
+# modifies a single line of C or C++. That is why they can be trusted without a
+# compiler, and it is the main reason the backlog was worked in this order.
+
+# --- diagnostics -----------------------------------------------------------
+# Run 0101 FIRST. Until it reports, every regex in the profile arms is a guess
+# and a null A/B result is uninterpretable (no difference, or no match?).
+#
+# 0101 is deliberately zero-added-fault-risk: it matches only on applicationName
+# and engineName, both of which xmlconfig.c NULL-normalises and upstream exercises
+# heavily. It gates arms 0102-0106, so it must be the least fragile artifact here.
+probe    0101-eden-driconf-probe-match-key.patch
+
+# 0107 is the SECOND-STAGE probe, and the only arm with a crash-on-launch path:
+# execName is not NULL-normalised and parseAppAttr() does not NULL-check it.
+# Run it ONLY if 0101 reported CONTROL-only. Keeping it out of 0101 means a fault
+# cannot destroy the CONTROL result, which is the most valuable bit in the project
+# and is obtainable at no risk (REVIEW.md R2-28).
+probe    0107-eden-driconf-probe-executable.patch
+
+# --- B3: GMEM vs sysmem autotune sweep -------------------------------------
+autotune 0102-eden-driconf-autotune-prefer-sysmem.patch
+autotune 0103-eden-driconf-autotune-prefer-gmem.patch
+
+# --- B6: concurrent binning ------------------------------------------------
+binning  0104-eden-driconf-allow-concurrent-binning.patch
+
+# --- B7: LRZ retention -- HIGHEST VISUAL RISK, screenshot set mandatory -----
+lrz      0105-eden-driconf-disable-conservative-lrz.patch
+
+# --- 02xx: SOURCE-CODE arms (C/C++), not driconf data ----------------------
+# These differ from every 01xx arm in one way that matters more than any other:
+# they have NEVER BEEN COMPILED. This project has no NDK, meson or clang, so a
+# 02xx arm can fail to build outright, which no 01xx arm can. Each carries its own
+# NOT COMPILE-TESTED section; read it before building, and build before measuring.
+#
+# They are also the reason scripts/build.sh now asserts the pre-image blob of
+# EVERY path in EVERY selected patch: these are multi-file, and the old
+# single-file anchor check would have left their other paths unguarded (W3).
+
+# B5: KGSL timeline sync. Upstream MR !39751 verbatim + a default-off gate.
+# Highest-risk arm in the repo: sync bugs present as hangs, GPU resets or
+# intermittent corruption, and it depends on kernel support nobody here can probe.
+# Requires a clean MULTI-HOUR session report before it may be recommended at all.
+kgsl     0201-kgsl-timeline-sync-mr39751.patch
+
+# B5 paired build, gate compiled ON. Same code as 0201, default flipped to true.
+# Exists because a runtime property cannot be confirmed to have reached a
+# zygote-forked Android app, and the driver logs nothing about which sync path it
+# selected - so measuring arm B via a property left four explanations for an
+# identical result (REVIEW.md R6-31). Install-to-enable removes two of them.
+# THE ONLY PATCH HERE WHOSE COMPILED-IN DEFAULT IS NOT UPSTREAM BEHAVIOUR.
+# Correct for a paired measurement build, wrong for anything shipped - never
+# promote it toward patches/series.
+kgsl     0203-kgsl-timeline-sync-enabled.patch
+
+# B9: makes the autotuner's two hardcoded draw-count thresholds sweepable.
+# A MEASUREMENT INSTRUMENT, not an optimisation: defaults reproduce upstream's
+# constants exactly, so an unconfigured build behaves identically to an unpatched
+# one. Try the zero-code arms (0102/0103, TU_AUTOTUNE_FLAGS=tune_small) first.
+autotune 0202-autotune-sweepable-draw-thresholds.patch
+
+# --- B6 x B7 combined ------------------------------------------------------
+# Exists because 0104's own HOW TO MEASURE requires testing concurrent binning
+# together with non-conservative LRZ (a7xx keeps two LRZ buffers partly because
+# of CB, so they interact), and that combination cannot be built by stacking two
+# arms. Inherits 0105's mandatory 8-position visual check, and requires both
+# single-arm results first (REVIEW.md R1-6).
+combo    0106-eden-driconf-cb-plus-lrz.patch

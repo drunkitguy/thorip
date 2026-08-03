@@ -1,0 +1,121 @@
+From ff3cc7e1afd7c10642255a58ae4bc62c2e743c72 Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:15:05 -0400
+Subject: thorip: Eden arm - tu_autotune_algorithm=prefer_gmem
+
+PROBLEM
+  Counterpart to arm 0102. If the `bandwidth` autotuner's fixed GMEM handicap is
+  mis-tuned for a740, it may be choosing sysmem for renderpasses that would have
+  been cheaper in GMEM. a740 is a tiler with on-chip GMEM and
+  has_hw_bin_scaling = True, so the GMEM path is first-class on this part. This
+  arm tests the opposite extreme from 0102 so the sweep brackets the default
+  instead of probing only one side of it.
+
+  a740 flag citation, corrected per REVIEW.md R1-12: has_hw_bin_scaling is set
+  in a7xx_gen2 (src/freedreno/common/freedreno_devices.py:856), NOT in
+  a7xx_base. a740 inherits it because its A6xxGPUInfo is constructed with
+  [a7xx_base, a7xx_gen2] (the add_gpus() block at line 1097). The value on a740
+  is True either way; the earlier citation named the wrong symbol, which matters
+  because STATUS W1 exists so a reader can re-derive the value from the symbol.
+
+MECHANISM
+  Sets the existing declared driconf key tu_autotune_algorithm to prefer_gmem
+  for Eden. No new code. Always renders through GMEM, removing the
+  per-renderpass decision and its ZPASS_DONE-based profiling.
+
+RISK
+  No correctness risk; both paths are conformant and already selected at runtime
+  by the autotuner. Risk is a performance regression: forcing GMEM on
+  renderpasses that do not fit tiles well pays tile setup plus a load and a
+  store per tile for no benefit.
+
+SUSTAINED-COST ANALYSIS
+  Expected bandwidth-NEUTRAL to bandwidth-REDUCING relative to 0102, because
+  GMEM resolves from on-chip memory rather than streaming colour and depth to
+  LPDDR5X. Per PLAN section 4 rule 3 that makes it the thermally preferable of
+  the two forced arms, so if it ties with 0102 on frametime it should win the
+  tie-break. What it spends instead is GMEM residency and per-tile load/store
+  work, which is on-chip and does not scale DRAM power. No CPU work added, no
+  always-on instrumentation.
+
+  HYPOTHESIS (unmeasured)
+    Direction only: for TOTK's many small renderpasses, forced GMEM may pay tile
+    setup the default would have avoided; for its large heavy-overdraw passes it
+    may avoid DRAM traffic the default incurs. Net sign unknown. Magnitude not
+    predicted.
+
+KILL-SWITCH
+  Build-level: not in patches/series; build with
+    scripts/build.sh --with=0103
+  Runtime:
+    env var        tu_autotune_algorithm=bandwidth
+    Android prop   setprop mesa.tu.autotune.algorithm bandwidth
+  See the property-name note in patch 0102 for why this option uses the
+  unprefixed "mesa." form.
+
+HOW TO MEASURE
+  Arm C of the PLAN section 6.3 three-arm sweep described in patch 0102. Same
+  reporting requirements: p99 and p99.9 frametime, last-minute versus
+  first-minute sustained comparison over a 10+ minute run, frames over 25 ms,
+  battery percent, start and end temperature, and A-then-A-again agreement.
+HOW THE OVERRIDE ACTUALLY WORKS (corrected per REVIEW.md R1-8). The function
+  that makes an env var or Android property beat a matching driconf section is
+  parseOptConfAttr() in src/util/xmlconfig.c, NOT driParseOptionInfo().
+  driParseOptionInfo() applies os_get_option() over the BUILT-IN DEFAULT and runs
+  before any conf section is parsed, so citing it would not establish precedence
+  over the profile. parseOptConfAttr() takes an
+    else if (os_get_option(cache->info[opt].name))
+  branch that discards the conf value and logs
+    ATTENTION: option value of option %s ignored.
+  That log line is the on-device confirmation string to look for.
+
+  AN EMPTY PROPERTY VALUE IS INDISTINGUISHABLE FROM UNSET (REVIEW.md R1-1).
+  os_get_android_option() returns a value only when
+  __system_property_get() reports len > 0, so `setprop <key> ""` leaves
+  os_get_option() returning NULL and the override branch is never taken. Setting
+  a property to the empty string is therefore NEVER a valid way to ask for
+  upstream behaviour anywhere in this repo. Use a real value, or change the
+  build. The bare env-var form differs: getenv() returns a non-NULL empty
+  string, so `force_vk_devicename=` as an env var does take the branch.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes. Generated from a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 (mesa 26.2.0-rc3) via the
+  github.com/sailfishos-mirror/mesa mirror, then git format-patch, then
+  re-checked with `git apply --check` and a real `git am --3way` against a
+  pristine checkout of the same SHA. Pre-image blob of the single file this
+  patch touches, src/freedreno/vulkan/00-turnip-defaults.conf, is
+  0596f6c0e568399b0604f4dd7f5482181735f16a; verify with
+    git show 5db7111ffb9f932815baf7b299cd4db772e6d301:src/freedreno/vulkan/00-turnip-defaults.conf | git hash-object --stdin
+  This patch touches exactly that one path and no other.
+
+  NOT compile-tested: this repo has no NDK, meson or clang. The change is data
+  only and adds no C or C++.
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 0596f6c0e568399b0604f4dd7f5482181735f16a..a633bd21e21748c0855264e64a9bd197e9f9d4ba 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -117,5 +117,19 @@
+             <!-- All enemies are invisible without tu_enable_ssbo_emulation -->
+             <option name="tu_enable_ssbo_emulation" value="true" />
+         </application>
++        <!-- thorip Eden/TOTK arm: force GMEM rendering (B3 sweep arm C)
++             Opt-in A/B arm, not in patches/series. See docs/TUNING.md.
++             Match keys are UNVERIFIED for Eden; run the 0101 probe first.
++             Both an application and an engine block are carried because it is
++             unknown which of pApplicationName / pEngineName Eden populates. They
++             set the same option to the same value, so a double match re-sets the
++             option to the value it already had and is harmless.
++        -->
++        <application name="thorip Eden app" application_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_autotune_algorithm" value="prefer_gmem" />
++        </application>
++        <engine engine_name_match="[Ee]den|[Yy]uzu">
++            <option name="tu_autotune_algorithm" value="prefer_gmem" />
++        </engine>
+     </device>
+ </driconf>

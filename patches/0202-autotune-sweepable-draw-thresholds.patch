@@ -1,0 +1,252 @@
+From c4c1abbf425a2df9100498decb70340b60161142 Mon Sep 17 00:00:00 2001
+From: thorip <thorip@invalid.local>
+Date: Mon, 3 Aug 2026 13:26:35 -0400
+Subject: thorip: make the autotuner's draw-count thresholds sweepable (B9)
+
+PROBLEM
+  PLAN B9 proposed bounding the autotuner's ZPASS_DONE sample-counting overhead,
+  on the theory that a Switch emulator's very many small renderpasses each pay
+  profiling cost that exceeds the benefit of the decision.
+
+  READING THE PINNED TREE LARGELY REFUTES THAT PREMISE, and this is the third
+  backlog item where the work turned out to be already upstream (after B2's disk
+  cache and B6's concurrent-binning driconf key). In
+  tu_autotune.cc:get_optimal_mode():
+
+      bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) &&
+                             rp_state->drawcall_count < 5 &&
+                             (!latency_info || !latency_info->seen_latency_spike);
+      if (!enabled || simultaneous_use || ignore_small_rp)
+         return default_mode;
+
+  A renderpass with fewer than 5 draws returns early with default_mode and never
+  reaches the attach_rp_entry() call that allocates an rp_entry, so NO ZPASS_DONE
+  instrumentation is emitted for it at all. The mod_flag enum says as much:
+  TUNE_SMALL is documented as "Try tuning all RPs with <= 5 draws, ignored by
+  default." Upstream's own comment explains why: small renderpasses are hard to
+  hash stably across command buffers.
+
+  So the overhead B9 set out to bound is already bounded by default, and writing
+  a second bounding mechanism would be STATUS W8 reinvention.
+
+  What is genuinely unknown is whether 5 is the right cut-off for Eden, whose
+  renderpasses are smaller and far more numerous than the native applications
+  upstream tuned against. Too low and the emulator's mid-size renderpasses get
+  instrumented for little benefit; too high and renderpasses that would have
+  benefited from a real decision silently fall back to SYSMEM. The BIG_GMEM
+  threshold of 10 draws is the same kind of untuned constant. Neither can be
+  swept without rebuilding.
+
+MECHANISM
+  Exposes both hardcoded constants as runtime-readable numbers, with defaults
+  equal to upstream's values. THIS IS A MEASUREMENT INSTRUMENT, NOT AN
+  OPTIMISATION - it makes an experiment possible and by itself changes nothing:
+
+    static const int64_t thorip_small_rp_draws =
+       debug_get_num_option("THORIP_AT_SMALL_RP", 5);
+    static const int64_t thorip_big_gmem_draws =
+       debug_get_num_option("THORIP_AT_BIG_GMEM", 10);
+
+  and the two comparisons use those instead of the literals 5 and 10. Adds
+  #include "util/u_debug.h", because this file uses os_get_option() already
+  (lines 277 and 305) but does not include u_debug.h, where
+  debug_get_num_option() is declared (u_debug.h:375).
+
+  Deliberately NOT done: no new bounding mechanism, no cap on instrumented
+  renderpasses per frame, no change to what is instrumented. The zero-code
+  alternatives remain the first thing to try, and they bracket this from both
+  sides: TU_AUTOTUNE_FLAGS=tune_small instruments MORE (it removes the small-RP
+  skip), while TU_AUTOTUNE_ALGO=prefer_gmem or prefer_sysmem removes profiling
+  entirely. Arms 0102 and 0103 already cover the latter.
+
+RISK
+  It is C and IT HAS NEVER BEEN COMPILED. This project has no NDK, meson or clang
+  (PROJECT_BRIEF section 4), so this patch could fail to build outright - a
+  materially different risk class from the 01xx driconf data patches, and one that
+  "the patch applies cleanly" does not address.
+
+  What was checked by reading the pinned tree rather than by compiling:
+    * debug_get_num_option(const char *, int64_t) is declared at u_debug.h:375,
+      and the include is added explicitly rather than assumed transitive.
+    * The comparison types are sound. rp_state->drawcall_count is uint32_t and
+      the thresholds are int64_t; the usual arithmetic conversions widen the
+      uint32_t to int64_t, which represents every uint32_t value, so both
+      comparisons stay signed and correct with no -Wsign-compare exposure. This
+      is why int64_t was chosen over uint32_t or int.
+    * Both statics are declared before the early_return_mode lambda that captures
+      by reference, so the capture is well-formed.
+    * C++11 guarantees thread-safe initialisation of function-local statics, which
+      matters because get_optimal_mode() is reachable from multiple threads.
+      Caching is necessary: debug_get_num_option() re-reads the environment on
+      every call and this is a per-renderpass path.
+    * Braces and parentheses in both rewritten conditions were re-read against
+      the real file; the second is a two-line reflow of one condition.
+
+  Behavioural risk with defaults: none by construction, since the defaults are
+  upstream's constants. Behavioural risk when swept: a badly chosen value degrades
+  the tiling decision, which is a PERFORMANCE regression, not a correctness one -
+  both GMEM and SYSMEM are conformant paths the autotuner already chooses between
+  at runtime. A very low THORIP_AT_SMALL_RP additionally re-enables the unstable
+  hashing upstream avoids for small renderpasses, so expect noisy, poorly
+  reproducible decisions there rather than a clean win or loss.
+
+SUSTAINED-COST ANALYSIS
+  With defaults: zero. Two extra 64-bit loads once per process, and the same
+  comparisons as before.
+  When swept: raising THORIP_AT_SMALL_RP REDUCES instrumentation, so it is
+  thermally neutral-to-positive - fewer ZPASS_DONE writes and fewer rp_entry
+  allocations. Lowering it spends more CPU and a little more GPU on profiling, and
+  PLAN section 4 rule 4 warns that instrumentation itself burns power, so a lower
+  value must justify itself on sustained frametime and battery, not on peak.
+  THORIP_AT_BIG_GMEM only takes effect when TU_AUTOTUNE_FLAGS=big_gmem is also
+  set; biasing toward GMEM is bandwidth-reducing and therefore the thermally
+  preferable direction on this device.
+
+  HYPOTHESIS (unmeasured)
+    Direction only, magnitude deliberately not predicted: if Eden's renderpasses
+    cluster just above or just below 5 draws, moving the threshold may change how
+    many renderpasses get a real autotune decision instead of the SYSMEM default.
+    Which direction helps is genuinely unknown, and the honest expectation is
+    that this arm's most likely outcome is "no measurable difference at any
+    threshold", which would be a useful negative result closing B9.
+
+KILL-SWITCH
+  Default is upstream behaviour: unset options mean the constants 5 and 10, so
+  applying this patch alone changes nothing. It is in patches/series.arms and
+  never patches/series.
+
+  To sweep:
+    env var        THORIP_AT_SMALL_RP=<n>        THORIP_AT_BIG_GMEM=<n>
+    Android prop   setprop debug.mesa.thorip.at.small.rp <n>
+                   setprop debug.mesa.thorip.at.big.gmem <n>
+  To restore upstream constants: unset both, or set 5 and 10 explicitly.
+  Build-level: install a build without --with=0202.
+
+  Property-name budget, computed before the names were chosen.
+  os_get_android_option() prepends "mesa." because neither name starts with
+  "MESA_", maps '_' to '.', lowercases, then tries "debug.", "vendor." and "" into
+  a char[PROP_NAME_MAX] buffer; bionic's PROP_NAME_MAX is 32, leaving 31 usable
+  characters plus NUL.
+    debug.mesa.thorip.at.small.rp    29 chars  fits
+    vendor.mesa.thorip.at.small.rp   30 chars  fits
+    debug.mesa.thorip.at.big.gmem    29 chars  fits
+    vendor.mesa.thorip.at.big.gmem   30 chars  fits
+  All forms fit, which is why the names are abbreviated to AT_SMALL_RP and
+  AT_BIG_GMEM rather than spelled out.
+
+  NOTE: do not try to restore a default by setting a property to the empty
+  string. os_get_android_option() returns a value only when
+  __system_property_get() reports len > 0, so an empty property is
+  indistinguishable from unset - which here happens to give the right answer by
+  accident, but is never a reliable way to express intent in this repo.
+
+HOW TO MEASURE
+  Zero-code arms FIRST, because they are cheaper and they bracket this one:
+    TU_AUTOTUNE_FLAGS=tune_small   removes the small-RP skip entirely (more
+                                   instrumentation, the opposite direction)
+    arms 0102 / 0103               remove profiling entirely via prefer_sysmem /
+                                   prefer_gmem
+  If neither of those moves sustained frametime, the threshold almost certainly
+  does not either, and B9 should be closed as a negative result rather than swept.
+
+  If they do move it, sweep THORIP_AT_SMALL_RP over 0, 2, 5 (upstream), 10, 20 on
+  the PLAN section 6.2 route. Per arm, minimum 10 minutes with the first 3
+  discarded, and A/B/A around the default: report p99 and p99.9 frametime, mean
+  frametime over the LAST minute versus the FIRST minute after warm-up, count of
+  frames over 25 ms, battery percent consumed, and start/end skin temperature.
+  Average FPS alone is not an acceptable report.
+
+  Note that 0 and 2 will produce noisier run-to-run variation by design, because
+  they re-enable the unstable small-renderpass hashing upstream avoids. Treat a
+  single good run at a low threshold with suspicion and require the A-then-A-again
+  agreement check.
+
+VERIFIED-AGAINST-UPSTREAM
+  yes, for application. Generated by editing a real checkout of
+  5db7111ffb9f932815baf7b299cd4db772e6d301 obtained from the
+  github.com/sailfishos-mirror/mesa mirror, committing, and running
+  git format-patch --full-index. Re-checked with git apply --check and a real
+  git am --3way against a pristine checkout of the same SHA.
+
+  Touches exactly one path, src/freedreno/vulkan/tu_autotune.cc, which exists at
+  the pinned SHA and whose full 40-character pre-image blob scripts/build.sh
+  asserts before applying. Every anchor was matched exactly once, asserted in the
+  generator, so the hunks cannot have landed somewhere unintended.
+
+  Quoted upstream facts are verbatim from that tree: the ignore_small_rp condition
+  and its surrounding comment, the TUNE_SMALL enumerator comment at line 109, the
+  BIG_GMEM comparison inside the early_return_mode lambda, the os_get_option()
+  uses at lines 277 and 305, and the debug_get_num_option() declaration at
+  u_debug.h:375.
+
+  NOT COMPILE-TESTED, which for a C++ patch is a much stronger caveat than for the
+  data patches. See RISK. The first person with a toolchain should build this arm
+  before anyone attempts to measure with it.
+---
+ src/freedreno/vulkan/tu_autotune.cc | 39 +++++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index e60329d24010b7b9a04f53907e7e76ee1bc94902..2f237e8282966f4413ba6580ca459e365212a45d 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -13,6 +13,7 @@
+ #include <string_view>
+ 
+ #include "util/rand_xor.h"
++#include "util/u_debug.h"
+ 
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+@@ -1809,7 +1810,40 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   /* thorip: make the two hardcoded draw-count thresholds sweepable.
++    *
++    * This is a MEASUREMENT INSTRUMENT, not an optimisation. Both defaults below
++    * reproduce upstream's constants exactly, so an unconfigured build behaves
++    * identically to an unpatched one.
++    *
++    * Upstream already skips the autotuner entirely for renderpasses with fewer
++    * than 5 draws (this condition), which means PLAN B9's premise - that many
++    * small renderpasses each pay ZPASS_DONE profiling overhead - is already
++    * handled by default. What is NOT known is whether 5 is the right cut-off for
++    * a Switch emulator, whose renderpasses are far smaller and far more numerous
++    * than the native apps upstream tuned against. The same applies to the
++    * BIG_GMEM threshold of 10 draws below. Neither constant can be swept without
++    * rebuilding, so expose them.
++    *
++    * Read through debug_get_num_option() so each resolves as an environment
++    * variable AND as an Android property; getenv() is unreliable in a
++    * zygote-forked app. Mapped property names, both inside bionic's
++    * PROP_NAME_MAX of 32:
++    *   debug.mesa.thorip.at.small.rp    29 chars
++    *   debug.mesa.thorip.at.big.gmem    29 chars
++    *
++    * Cached in function-local statics because get_optimal_mode() runs once per
++    * renderpass and debug_get_num_option() re-reads the environment on every
++    * call. C++11 guarantees thread-safe initialisation of function-local statics,
++    * so this is safe on the multi-threaded submit paths.
++    */
++   static const int64_t thorip_small_rp_draws =
++      debug_get_num_option("THORIP_AT_SMALL_RP", 5);
++   static const int64_t thorip_big_gmem_draws =
++      debug_get_num_option("THORIP_AT_BIG_GMEM", 10);
++
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) &&
++                          rp_state->drawcall_count < thorip_small_rp_draws &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)
+@@ -1823,7 +1857,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     */
+    bool can_early_return = !config.test(mod_flag::PREEMPT_OPTIMIZE);
+    auto early_return_mode = [&]() -> std::optional<render_mode> {
+-      if ((config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= 10) ||
++      if ((config.test(mod_flag::BIG_GMEM) &&
++           rp_state->drawcall_count >= thorip_big_gmem_draws) ||
+           config.is_enabled(algorithm::PREFER_GMEM))
+          return render_mode::GMEM;
+       if (config.is_enabled(algorithm::PREFER_SYSMEM))
